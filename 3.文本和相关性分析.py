@@ -3,30 +3,27 @@
 @File    ：词频分析.py
 @IDE     ：PyCharm
 @Date    ：2023/5/30 14:34
+@Updated : 2023/10/xx 支持多组关键词链式关联分析
 
 文本和相关性分析的逻辑
-1. 待抽取的词分为N个数组(比如2个 - 供应链、风险）
+1. 待抽取的词分为N个数组
 2. 对年报进行分词，成为一个大数组
 3. 按照N个数组内的每个词，寻找每个词出现的位置，构建N个位置数组
-4. 对比遍历N个数组，寻找在K个词是否存在其他关联词
-
+4. 递归遍历：先找Group1，在step范围内找Group2，更新范围后在step范围内找Group3...直到GroupN
 '''
 import os
 import re
 import jieba
-# import difflib
 import openpyxl
-import re
-
-
+import bisect  # 引入二分查找模块，用于加速索引查找
 
 # 输入年份区间
-start_year = "2009"
-end_year = "2024"
+start_year = "2013"
+end_year = "2013"
 # 相关性计算，多少个词内
-steps = [5, 10, 15, 20, 25]
+steps = [5, 10, 15, 20]
 # 文件存储路径
-work_path="/Users/bl/git/pdftToText/reports"
+work_path = "/Users/bl/git/pdftToText/reports"
 
 
 def clean_excel_text(text):
@@ -35,63 +32,92 @@ def clean_excel_text(text):
     """
     if not isinstance(text, str):
         return text
-    
+
     # 正则表达式：匹配所有非法控制字符
     cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', text)
     return cleaned
 
-# 在指定步长里找是否匹配
-def check_key_in_else_target(idx, step, keywordsgroup_index):
-    result = 0
 
-    for i, target in enumerate(keywordsgroup_index):
-        if i != 0:
-            found = False
-            # 在n步之内找正向index
-            for x in range(step):
-                next_idx = idx + x + 1
-                # 如果找到，设置为true，不继续循环
-                try:
-                    if target.index(next_idx):
-                        found = True
-                        break
-                except Exception as e:
-                    found = False
-            # 正向没找到，去负向继续找
-            if found == False:
-                for x in range(step):
-                    next_idx = idx - x - 1
-                    # 如果找到，设置为true，不继续循环
-                    try:
-                        if target.index(next_idx):
-                            found = True
-                            break
-                    except Exception as e:
-                        found = False
-            # 如果一个idx在第一个目标查找词内就没找到，就不用继续遍历了
-            if found == False:
-                break
-            # 如果找到了就继续找下一个
-            # 如果找到最后一个匹配也是能找到，就设置数
-            if (i == len(keywordsgroup_index) - 1 & found == True):
-                result = 1
+def check_chain_recursive(group_idx, current_min, current_max, step, all_groups_indices):
+    """
+    核心递归函数：检查是否存在满足步长条件的关键词链。
+    
+    :param group_idx: 当前需要查找的关键词组索引 (从1开始，因为0是基准)
+    :param current_min: 当前链中已找到关键词的最小索引位置
+    :param current_max: 当前链中已找到关键词的最大索引位置
+    :param step: 允许的步长
+    :param all_groups_indices: 所有关键词组的位置列表 [[idx1, idx2...], [idx1...], ...]
+    :return: Boolean 是否找到完整链
+    """
+    # Base Case: 如果 group_idx 已经等于组的总数，说明所有组都找到了匹配
+    if group_idx >= len(all_groups_indices):
+        return True
 
-    return result
+    target_indices = all_groups_indices[group_idx]
+    
+    # 如果某一类关键词根本没出现过，直接返回False
+    if not target_indices:
+        return False
+
+    # 确定搜索范围：当前已知范围的 [min-step, max+step]
+    search_min = current_min - step
+    search_max = current_max + step
+
+    # 优化：使用二分查找(bisect_left)快速定位到第一个 >= search_min 的位置
+    # 避免遍历整个 target_indices 数组，大幅提升性能
+    start_pos = bisect.bisect_left(target_indices, search_min)
+
+    # 从定位到的位置开始向后遍历
+    for i in range(start_pos, len(target_indices)):
+        idx = target_indices[i]
+        
+        # 如果当前索引已经超出了允许的最大范围，后面的肯定也不符合，直接中断
+        if idx > search_max:
+            break
+        
+        # 找到了一个符合位置条件的词
+        # 更新当前的最小和最大位置范围
+        new_min = min(current_min, idx)
+        new_max = max(current_max, idx)
+        
+        # 递归去寻找下一组 (group_idx + 1)
+        # 只要找到一条成功的路径，就返回 True
+        if check_chain_recursive(group_idx + 1, new_min, new_max, step, all_groups_indices):
+            return True
+    
+    # 如果遍历完范围内所有候选词都没能走通后续的链，返回 False
+    return False
+
 
 # 计算匹配值
 def count_relative(keywordsgroup_index, steps):
-    # 统计总相关字出现字数
-    related_words_counts = [0] * len(steps)
-    # 目标遍历数组，其余数组对其进行比较
-    target = keywordsgroup_index[0]
-    # 遍历
-    for idx in target:
-        # 根据不同step进行查找
-        for i, step in enumerate(steps):
-            check_step_count = check_key_in_else_target(idx, step, keywordsgroup_index)
-            related_words_counts[i] = related_words_counts[i] + check_step_count
+    """
+    计算关联性：支持N组关键词
+    逻辑：idx1 -> (step) -> idx2 -> (step based on range idx1,idx2) -> idx3 ...
+    """
+    # 如果少于2组，无法计算关联，返回0
+    if len(keywordsgroup_index) < 2:
+        return [0] * len(steps)
 
-    return  related_words_counts
+    # 统计总相关字出现字数结果
+    related_words_counts = [0] * len(steps)
+    
+    # 第0组作为基准组 (Anchor Group)
+    base_group = keywordsgroup_index[0]
+    
+    # 遍历第0组的每一个出现位置
+    for base_idx in base_group:
+        # 针对每一个步长设定分别计算
+        for i, step in enumerate(steps):
+            # 调用递归函数，从第1组开始找
+            # 初始的 min 和 max 都是 base_idx
+            is_found = check_chain_recursive(1, base_idx, base_idx, step, keywordsgroup_index)
+            
+            if is_found:
+                related_words_counts[i] += 1
+
+    return related_words_counts
+
 
 # 抽取关键字
 def extract_keywords(keywordsGroup, root, file_origin_name):
@@ -99,7 +125,7 @@ def extract_keywords(keywordsGroup, root, file_origin_name):
 
     # 每个分类单独计数
     keywordsgroup_counts = [0] * len(keywordsGroup)
-    # 记录查找到的keywords的index
+    # 记录查找到的keywords的index，保持有序，用于二分查找
     keywordsgroup_index = [[] for i in range(len(keywordsGroup))]
     # 记录查找到的keywords的key
     keywordsgroup_item = [set() for i in range(len(keywordsGroup))]
@@ -107,7 +133,11 @@ def extract_keywords(keywordsGroup, root, file_origin_name):
     # 统计总字数
     total_words = 0
     # 抽取后的文件的存放路径
-    tempPath= os.path.join(root, f"temp")
+    tempPath = os.path.join(root, f"temp")
+    
+    # 结果初始化
+    related_words_counts = [0] * len(steps)
+
     try:
         with open(filename, 'r', encoding='utf-8') as f:
             content = f.read()
@@ -123,12 +153,13 @@ def extract_keywords(keywordsGroup, root, file_origin_name):
         # 统计总字数
         total_words = len(words)
 
-
-        #保存下分词后的数据，主要用于过程检测
+        # 保存下分词后的数据，主要用于过程检测
+        # (这部分代码保持原样，仅做缩进调整)
         workbook = openpyxl.Workbook()
         worksheet = workbook.active
         worksheet.title = "Alice"
         worksheet.append(["分词结果"])
+        
         # 1. 生产一个key与index的字典
         words_dict = {}
         try:
@@ -139,7 +170,7 @@ def extract_keywords(keywordsGroup, root, file_origin_name):
                 # 写入excel
                 worksheet.append([clean_item])
                 if clean_item not in words_dict:
-                    words_dict[clean_item]=[]
+                    words_dict[clean_item] = []
                 words_dict[clean_item].append(idx)
         except Exception as e:
             print("生产字典错误", str(e))
@@ -154,13 +185,9 @@ def extract_keywords(keywordsGroup, root, file_origin_name):
         # 2. 进行遍历匹配
         for j, keywords in enumerate(keywordsGroup):
             for keyword in keywords:
-                # 关键词创建正则表达式，与分词的每个词进行匹配
-                # 拥有解决“负债率”和“企业负债率”不一致的问题
-                # 如果不考虑多词组的关联计算，其实可以在分词时使用search分词，可以直接拆细词
-                # 但是考虑关联，需要计算词的距离，所以无法search分词
                 patten = rf"{keyword}"
                 for word in words_dict:
-                    if(re.search(patten, word)):
+                    if re.search(patten, word):
                         match_item = words_dict[word]
                         # 找到，该分类的统计数据+1
                         keywordsgroup_counts[j] = keywordsgroup_counts[j] + len(match_item)
@@ -168,8 +195,11 @@ def extract_keywords(keywordsGroup, root, file_origin_name):
                         keywordsgroup_index[j].extend(match_item)
                         # 记录匹配的keyword
                         keywordsgroup_item[j].add(keyword)
-        # 进行关联计算
-        # 将第一个关键词组依次找出顺序，并于剩余关键词组内找寻相关顺序step步长内是否都有关联
+            
+            # 关键步骤：必须对index进行排序，否则后续二分查找会出错
+            keywordsgroup_index[j].sort()
+
+        # 进行关联计算 (使用新的递归逻辑)
         related_words_counts = count_relative(keywordsgroup_index, steps)
 
     except FileNotFoundError:
@@ -188,7 +218,6 @@ def count_txt_files(folder_path, start_year=None, end_year=None):
     统计指定文件夹及其子文件夹中符合年份要求的所有txt文件数量。
     """
     total_files = 0
-    processed_files = 0
 
     try:
         # 遍历文件夹中的所有文件和子文件夹
@@ -197,7 +226,8 @@ def count_txt_files(folder_path, start_year=None, end_year=None):
             match = re.match(r'.*([12]\d{3}).*', os.path.basename(root))
             if match:
                 year = match.group(1)
-                if (start_year is not None and int(year) < int(start_year)) or (end_year is not None and int(year) > int(end_year)):
+                if (start_year is not None and int(year) < int(start_year)) or (
+                        end_year is not None and int(year) > int(end_year)):
                     # 如果年份不符合要求，则移除该文件夹，防止遍历其中的文件
                     dirs[:] = []
                     continue
@@ -215,6 +245,7 @@ def count_txt_files(folder_path, start_year=None, end_year=None):
         print(str(e))
 
     return total_files
+
 
 def process_files(folder_path, keywordsGroup, start_year=None, end_year=None):
     """
@@ -248,7 +279,8 @@ def process_files(folder_path, keywordsGroup, start_year=None, end_year=None):
                 match = re.match(r'.*([12]\d{3}).*', os.path.basename(root))
                 if match:
                     year = match.group(1)
-                    if (start_year is not None and int(year) < int(start_year)) or (end_year is not None and int(year) > int(end_year)):
+                    if (start_year is not None and int(year) < int(start_year)) or (
+                            end_year is not None and int(year) > int(end_year)):
                         # 如果年份不符合要求，则移除该文件夹，防止遍历其中的文件
                         dirs[:] = []
                         continue
@@ -267,11 +299,14 @@ def process_files(folder_path, keywordsGroup, start_year=None, end_year=None):
                             if progress == 0:
                                 print(f"开始处理{filename}")
                             else:
-                                print(f"\r进度: {progress:.2f}%，正在处理{filename}, 已处理{processed_files}个文件，总共{total_files}个文件", end='', flush=True)
+                                print(
+                                    f"\r进度: {progress:.2f}%，正在处理{filename}, 已处理{processed_files}个文件，总共{total_files}个文件",
+                                    end='', flush=True)
                             processed_files += 1
 
                             # 提取关键词并统计词频和总字数
-                            related_words_counts, keywordsgroup_counts, total_words, keywordsgroup_item = extract_keywords(keywordsGroup, root, filename)
+                            related_words_counts, keywordsgroup_counts, total_words, keywordsgroup_item = extract_keywords(
+                                keywordsGroup, root, filename)
 
                             # 将结果写入Excel表格
                             data = [stock_code, company_name, year, total_words]
@@ -316,60 +351,32 @@ def process_files(folder_path, keywordsGroup, start_year=None, end_year=None):
 
 if __name__ == '__main__':
     # 设置要提取的关键词列表
+    # 这里定义了3组关键词，用于测试新的算法
     keywordsGroup = [
         [
-            "智能", "智慧", "数字", "数据", "网络", "电子", "机器学习", "机器人", "深度学习", "语义搜索",
-            "图像理解", "决策辅助", "生物识别", "人脸识别", "语音识别", "自然语言", "文本挖掘", "自动",
-            "征信", "虚拟", "增强现实", "混合现实", "互联网", "信息", "算法", "通信", "5G", "4G",
-            "卫星导航", "北斗导航", "物联网", "移动", "无人", "平台", "O2O", "B2B", "B2C", "C2B",
-            "C2C", "流计算", "图计算", "内存计算", "多方安全计算", "类脑计算", "绿色计算", "认知计算",
-            "融合架构", "亿级并发", "EB级存储", "云", "边缘计算", "区块链", "分布式计算", "差分隐私技术",
-            "分布式账本", "加密", "远程", "第三方支付", "NFC支付", "金融科技", "Fintech", "开放银行",
-            "量化金融"
-
-           
-
+            "境外", "全球",  "脱钩", "断链", "国际", "外贸", "贸易", "战争", "一带一路","冲突","武装","军事","金融战","FDI",
+            "地缘",  "海外", "离岸", "近岸", "友岸", "回岸","跨国", "外国", "国外", "汇率","外币", "外汇",  "外资", "美元",
+            "美联储", "对外",  "世界", "跨境", "自贸", "联合国","世贸",
         ],
         [
-            "重构", "重建", "再造", "重塑", "重新组合",
-            "修正", "改动", "修订", "调节",
-            "归并", "聚合",  "统一",
-            "融合", "合并", "糅合", "一体化", "渗透", "结合",
-            "协同", "合作", "协作", "配合", "联动", "共进",
-            "转型", "变革", "革新", "改革",
-            "转变", "变化", "演变", "过渡", "转换",
-            "协调", "平衡", "调和", "匹配", "兼顾",
-            "呼应", "辅助",
-            "横向一体化", "跨部门整合", "跨界融合", 
-            "组织重组", "架构调整", "组织优化", "改组",
-            "业务重组", "业务调整", "经营重构",
-            "结构重组", "架构优化", "组织再造", "结构调整",
-            "纵向一体化", "产业链整合",  "供应链融合",
-            "贯通", 
-            "资源共享", "资源整合", "信息共享", "优势互补",
-            "互补", "补充",  "优势结合",
-            "进化",  "发展",
-            "成长", "壮大", "扩展",
-            "演进", "演化",  
-            "跨部门",  "跨领域", "跨职能"
-            "跨界", "跨域", "跨行",
-            "创新", "制度调整",
-            "改造",   "翻新",
-            "重新设计",  "重新规划",
-            "更新", "焕新", 
-            "联合", "并购", "兼并", "收购"
-            "恢复", "升级", "改善", "进阶", "改良",
-            "流程优化", "流程再造", "流程升级", "优化流程",  "精简",
-            "链化", "产业链延伸", "供应链整合", "价值链升级"
+            '资产'
+        ],
+        [
+            "波动", "突变", "不可控", "不可预测", "不可预料", "不可预期", "动荡", "振荡", "复杂", "改变", "多变", "变数",
+            "变幻", "变化", "矛盾突出", "变动", "震荡", "风险", "未知", "无常", "不确定", "不稳",
+            "很难", "难以", "无法", "徘徊","挑战","上行","下行","降低","凸显","减少","增多",
+            "负面", "困境", "困难", "困扰", "流失", "垄断", "难题", "失衡", "突发", "危机", "考验", "冲击",
+            "低迷", "薄弱", "不利", "不足", "恶化", "压力", "严峻", "隐患", "争端", "中断", "矛盾", "打击", "紧张",
+            "不平衡", "缺少", "短缺", "危险", "混乱",  "下降", "下滑", "减弱", "不旺", "不振", 
+            "涌现", "出现", "突显",
 
-
-           ]  
+        ],
     ]
-    
+
     root_folder = f"{work_path}"
 
     # 输入处理结果的文件名
-    name = "动态能力第三阶1st.xlsx"
+    name = "海外资产1st-test.xlsx"
     # 暂存数目大小，默认为100，尽量别改太小，否则IO压力很大。
     size = 100
     # 处理文件夹中的所有txt文件，并将结果存储到Excel表格中
@@ -381,4 +388,3 @@ if __name__ == '__main__':
     except Exception as e:
         print("文件处理失败！！")
         print(str(e))
-
