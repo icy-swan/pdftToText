@@ -1,0 +1,14 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "年报关联分析（全量）",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "/usr/local/bin/python3",
+            "program": "${workspaceFolder}/3. 文本和相关性分析-加速版本.py",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        }
+    ]
+}
